@@ -160,7 +160,8 @@ def _primary(result, kind: str) -> fits.PrimaryHDU:
             h[f"QASLOT{m.slot:02d}"] = (m.name, f"bits {2 * m.slot}-{2 * m.slot + 1}")
     sel = result.selection
     for key, name in (("expnums", "SELEXP"), ("mjds", "SELMJD"), ("tileids", "SELTILE")):
-        h[name] = (to_ascii(",".join(map(str, sel.get(key, []))) or "all")[:68], f"{key} selection")
+        v = sel.get(key, [])
+        h[name] = (to_ascii(v if isinstance(v, str) else ",".join(map(str, v)) or "all")[:68], f"{key} selection")
     h["RUNTIME"] = (result.table.meta.get("RUNTIME", -1), "[s] pipeline run time")
     if sel.get("exposure_file"):    # v1.16
         h["EXPFILE"] = (to_ascii(Path(str(sel["exposure_file"])).name)[:68], "exposure selection file (TOML)")

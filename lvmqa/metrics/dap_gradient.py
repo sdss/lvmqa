@@ -19,7 +19,10 @@ flux variations cannot explain. Two components:
 GOOD     sector spread and IFU dipole <= 0.04 dex (10%), or not significant (< 3 sigma)
 WARNING  sector spread or IFU dipole > 0.04 dex (significant)
 MAJOR    sector spread or IFU dipole > 0.10 dex (26%, significant)
-UNDEFINED  no DAP file / SLITMAP, or < 2 sector boundaries with >= 10 usable cross pairs (faint
+Halpha from the DAP; from the SFrame only if requested with --set qa_fluxmap.halpha_source=sframe
+(v1.16; the same source as qa_fluxmap, see dap_fluxmap.map_source). Without DAP: UNDEFINED.
+
+UNDEFINED  no Halpha map (DAP file / SFrame) / SLITMAP, or < 2 sector boundaries with >= 10 usable cross pairs (faint
            fields: Halpha S/N > 5 needed in both fibers) and no mosaic dipole
 
 Validation: DRP 1.2.0 7333 (corrupted sp1): o1 = +1.10 dex -> MAJOR; all other 1.2.0 exposures
@@ -90,6 +93,7 @@ class Gradient(Metric):
         ValueSpec("e_ifu_dipole_dex", "f8", "", "Error of ifu_dipole_dex"),
         ValueSpec("ifu_dipole_pa", "f8", "", "Brighter IFU side, IFU frame (deg E of N + sci_pa)"),
         ValueSpec("mosaic_nodes", "i8", "", "Exposures in the qa_fluxmap graph (dipole fitted if member)"),
+        ValueSpec("halpha_source", "U6", "", "Source of the Halpha map: dap / sframe (v1.16)"),
     )
     main_value = "spread_dex"
 
@@ -109,21 +113,33 @@ class Gradient(Metric):
         """Worker: spectrograph sector offsets of this exposure (small dict)."""
         from ..multitile.sectors import sector_offsets
         from ..utils.ifu_layout import assign_fibers
+        from .dap_fluxmap import halpha_map, map_source
         p = self.params
-        if not ctx.has_dap:
-            return None
-        pt = ctx.dap_table("PT")
-        npc = ctx.dap_np_columns([f"flux_{LINE}", f"e_flux_{LINE}"])
-        ra, dec = np.asarray(pt["ra"], float), np.asarray(pt["dec"], float)
-        f, ef = np.asarray(npc[f"flux_{LINE}"], float), np.asarray(npc[f"e_flux_{LINE}"], float)
-        lay = assign_fibers(ra, dec, float(np.nan_to_num(ctx.row.get("sci_pa", 0.0))))
-        spec = lay["spec"]
-        try:   # exact spectrograph ids from the SLITMAP (the layout is only the fallback)
-            sm = ctx.slitmap
-            spm = dict(zip(np.asarray(sm["fiberid"]).astype(int), np.asarray(sm["spectrographid"]).astype(int)))
-            spec = np.array([spm.get(int(i), 0) for i in pt["fiberid"]])
-        except Exception:  # noqa: BLE001
-            pass
+        if map_source(ctx.cfg) == "sframe":          # v1.16: Halpha map from the SFrame (shared cache with qa_fluxmap)
+            if not ctx.has_sframe:
+                return None
+            pl = halpha_map(ctx.cfg, ctx.tileid, ctx.mjd, ctx.expnum, ctx.sframe_file)
+            if pl is None:
+                return None
+            ra, dec = np.asarray(pl["ra"], float), np.asarray(pl["dec"], float)
+            f, ef = np.asarray(pl["flux"], float), np.asarray(pl["eflux"], float)
+            lay = assign_fibers(ra, dec, float(np.nan_to_num(ctx.row.get("sci_pa", 0.0))))
+            spec = np.asarray(pl["spec"]).astype(int) if "spec" in pl else lay["spec"]
+        else:
+            if not ctx.has_dap:
+                return None
+            pt = ctx.dap_table("PT")
+            npc = ctx.dap_np_columns([f"flux_{LINE}", f"e_flux_{LINE}"])
+            ra, dec = np.asarray(pt["ra"], float), np.asarray(pt["dec"], float)
+            f, ef = np.asarray(npc[f"flux_{LINE}"], float), np.asarray(npc[f"e_flux_{LINE}"], float)
+            lay = assign_fibers(ra, dec, float(np.nan_to_num(ctx.row.get("sci_pa", 0.0))))
+            spec = lay["spec"]
+            try:   # exact spectrograph ids from the SLITMAP (the layout is only the fallback)
+                sm = ctx.slitmap
+                spm = dict(zip(np.asarray(sm["fiberid"]).astype(int), np.asarray(sm["spectrographid"]).astype(int)))
+                spec = np.array([spm.get(int(i), 0) for i in pt["fiberid"]])
+            except Exception:  # noqa: BLE001
+                pass
         with np.errstate(all="ignore"):
             ok = (f > 0) & (f / ef > p["min_snr"])
             r = sector_offsets(lay["x"], lay["y"], spec, np.log10(f), ok, pitch=p["pitch"],
@@ -141,12 +157,20 @@ class Gradient(Metric):
         return vals
 
     def compute_multi(self, payloads, cfg, drpall, shared=None):
+        from .dap_fluxmap import map_source
+        out = self._compute_multi(payloads, cfg, drpall, shared)
+        src = map_source(cfg)
+        for r in out.values():
+            r.values["halpha_source"] = src
+        return out
+
+    def _compute_multi(self, payloads, cfg, drpall, shared=None):
         p = self.params
         fm = (shared or {}).get("qa_fluxmap", {})
         out = {}
         for e, v in payloads.items():
             if v is None:
-                out[e] = self.result(QAFlag.UNDEFINED, note="no DAP file")
+                out[e] = self.result(QAFlag.UNDEFINED, note="no Halpha map (DAP file / SFrame)")
                 continue
             vals = dict(v)
             dip = fm.get(e)

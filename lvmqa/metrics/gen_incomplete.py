@@ -2,7 +2,8 @@
 qa_incomplete - completeness of the data products of one exposure.
 
 Checks that the SFrame and DAP files (table *.dap.fits.gz and model RSS *.output.fits.gz)
-exist, and how many science-IFU fibers carry no
+exist (the DAP checks are skipped for runs without DAP products, --no-dap: v1.16), and how many
+science-IFU fibers carry no
 usable data (NaN / ivar<=0 / masked) in each spectrograph channel (b, r, z) and for
 each spectrograph.
 """
@@ -38,6 +39,7 @@ class IncompleteData(Metric):
         ValueSpec("sframe_found", "bool", "", "SFrame file found"),
         ValueSpec("dap_found", "bool", "", "DAP file found"),
         ValueSpec("dap_output_found", "bool", "", "DAP output (model RSS) file found"),
+        ValueSpec("no_dap_run", "bool", "", "Run without DAP products (--no-dap): DAP checks skipped"),
         ValueSpec("n_sci", "i8", "", "Number of science-IFU fibers"),
         ValueSpec("n_lost", "i8", "", "Science fibers without usable data in any channel"),
         ValueSpec("frac_lost", "f8", "", "Fraction of science fibers lost (any channel)"),
@@ -68,7 +70,8 @@ class IncompleteData(Metric):
         if not ctx.has_sframe:
             return self.result(QAFlag.MAJOR, note="SFrame missing",
                                sframe_found=False, dap_found=ctx.has_dap,
-                               dap_output_found=ctx.has_dap_output)
+                               dap_output_found=ctx.has_dap_output,
+                               no_dap_run=bool(getattr(ctx.cfg, "no_dap", False)))
 
         sci = ctx.sci_fiber_index
         sm = ctx.slitmap[sci]
@@ -86,8 +89,9 @@ class IncompleteData(Metric):
         max_spec = max(spec_frac) if spec_frac else np.nan
         n_fibstat = int(np.sum(np.asarray(sm["fibstatus"]) != 0))
 
+        dap_expected = not getattr(ctx.cfg, "no_dap", False)
         dap_cov = np.nan
-        if ctx.has_dap:
+        if dap_expected and ctx.has_dap:
             pt = ctx.dap_table("PT")
             good_ids = set(np.asarray(sm["fiberid"])[~lost].tolist())
             dap_ids = set(np.asarray(pt["fiberid"]).astype(int).tolist())
@@ -99,7 +103,7 @@ class IncompleteData(Metric):
                     n_lost=int(lost.sum()), frac_lost=frac_lost,
                     frac_lost_b=frac["b"], frac_lost_r=frac["r"], frac_lost_z=frac["z"],
                     max_frac_lost_spec=max_spec, n_fibstatus_bad=n_fibstat,
-                    dap_coverage=dap_cov)
+                    dap_coverage=dap_cov, no_dap_run=not dap_expected)
 
         notes = []
         flag = QAFlag.GOOD
@@ -108,7 +112,9 @@ class IncompleteData(Metric):
             flag = QAFlag.MAJOR
             notes.append(f"{frac[worst_ch]:.0%} fibers lost in {worst_ch}, worst spectrograph {max_spec:.0%}")
         else:
-            if not ctx.has_dap:
+            if not dap_expected:
+                pass                          # --no-dap run: DAP products are not expected
+            elif not ctx.has_dap:
                 flag = QAFlag.WARNING
                 notes.append("DAP missing")
             elif not ctx.has_dap_output:

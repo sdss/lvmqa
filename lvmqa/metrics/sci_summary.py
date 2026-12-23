@@ -56,6 +56,13 @@ class SciSummary(Metric):
         raise RuntimeError(f"{self.name} is a summary metric (use summarize)")
 
     def summarize(self, results, metrics):
+        # v1.16: runs without DAP products (--no-dap): summaries that need the DAP cannot assess the
+        # science product -> UNDEFINED (known from the run, or from qa_incomplete's no_dap_run)
+        inc = results.get("qa_incomplete")
+        nd = (inc.values or {}).get("no_dap_run") if inc is not None else None
+        no_dap = getattr(self, "run_no_dap", False) or str(nd).strip() in ("True", "1", "true")
+        if no_dap and "dap" in self.needs:
+            return self.result(QAFlag.UNDEFINED, note="run without DAP products", components="", n_components=0)
         contrib, parts = {}, []
         for name, w in self.components.items():
             if name not in results:
@@ -91,7 +98,7 @@ _make("qa_line_fluxes", 21, "Emission-line fluxes (summary)",
       {"qa_fit_consistency": "hard", "qa_dap_pmfit": "hard", "qa_dap_npfluxes": "hard",
        "qa_lineratios": "hard", "qa_fluxmap": "hard", "qa_gradient": "hard", "qa_relflux_br": "hard",
        "qa_relflux_rz": "hard", "qa_absflux": "soft", "qa_skyline_sub": "soft", "qa_skycont_sub": "soft",
-       "qa_flatfield": "soft", "qa_telluric": "soft", "qa_incomplete": "hard"})
+       "qa_flatfield": "soft", "qa_telluric": "soft", "qa_incomplete": "hard", "qa_sky_oi": "soft"})
 _make("qa_kinematics", 22, "Kinematics (summary)",
       "Reliability of gas and stellar velocities and velocity dispersions",
       {"qa_gaskinematics": "hard", "qa_wavecal_b": "hard", "qa_wavecal_r": "hard", "qa_wavecal_z": "hard",
@@ -106,10 +113,11 @@ _make("qa_stars", 23, "Stellar continuum (summary)",
 _make("qa_abs_calibration", 24, "Flux calibration (summary)",
       "Absolute and relative flux calibration",
       {"qa_absflux": "hard", "qa_relflux_br": "hard", "qa_relflux_rz": "hard",
-       "qa_telluric": "hard", "qa_fluxmap": "hard", "qa_gradient": "hard", "qa_flatfield": "soft"})
+       "qa_telluric": "hard", "qa_fluxmap": "hard", "qa_gradient": "hard", "qa_flatfield": "soft"},
+      needs=())      # v1.16: evaluated without DAP from its DRP components (fluxmap / gradient are then UNDEFINED)
 _make("qa_general_drp", 25, "General DRP (summary)",
       "Instrument and data-reduction integrity",
       {"qa_incomplete": "hard", "qa_flatfield": "hard", "qa_skyline_sub": "hard",
        "qa_skycont_sub": "hard", "qa_lsf": "hard", "qa_wavecal_b": "hard", "qa_wavecal_r": "hard",
-       "qa_wavecal_z": "hard"},
+       "qa_wavecal_z": "hard", "qa_sky_oi": "hard"},
       needs=())

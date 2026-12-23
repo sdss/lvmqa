@@ -107,7 +107,21 @@ SPECS: Dict[str, Callable[[dict], List[dict]]] = {
         _two(f"{l}_sp{s}", p["warn_any"], p["bad_any"], f"{l} residual / sky, sp{s} (colour: status of sp{s})",
              flag=f"flag_sp{s}")
         for l in SKY_LINES_SKYLINE for s in (1, 2, 3)] + [
-        _two("max_abs_resid", p["warn_any"], p["bad_any"], "largest |residual| / sky (exc. OI5577)")],
+        _two("max_abs_resid", p["warn_any"], p["bad_any"], "largest |residual| / sky (exc. OI5577)")] + [
+        _p(f"{l}_q_sp{s}", f"{l} residual / per-fiber noise, sp{s} (relevance gate)",
+           ref=[(p.get("relevance", 1.0), "gate"), (-p.get("relevance", 1.0), "")], flag=f"flag_sp{s}")
+        for l in SKY_LINES_SKYLINE for s in (1, 2, 3)],
+    "qa_sky_oi": lambda p: [
+        _two("a_rel", p["warn_rel"], p["major_rel"], "[OI]6300 residual at Halpha=0 / sky line, all fibers"),
+        *[_two(f"a_rel_sp{s}", p["warn_rel"], p["major_rel"], f"[OI]6300 residual / sky line, sp{s} (colour: sp{s} status)",
+               flag=f"flag_sp{s}") for s in (1, 2, 3)],
+        _p("skyfib_rel", "sky-telescope residual (weighted SkyE/SkyW) / sky line",
+           ref=[(-p["warn_rel"], ""), (p["warn_rel"], "")]),
+        _p("floor_rel", "faintest-Halpha 20% residual / sky line", ref=[(-p["warn_rel"], ""), (p["warn_rel"], "")]),
+        _two("a_noise", p["relevance"], None, "residual / per-fiber noise (relevance gate)"),
+        _p("a_snr", "residual / its error (significance gate)", ref=[(p["nsig"], "gate"), (-p["nsig"], "")]),
+        _p("neb_p90", "nebular [OI] at Halpha p90 / sky line (b x H_p90)"),
+        _p("beta", "shift term of the faint-fiber residual [A] (diagnostic)")],
     "qa_skycont_sub": lambda p: [
         _p(f"floor_sp{s}_{c}", f"continuum floor sp{s} {c} [S/N]", [(p["snr_warn"], "W", "|"), (-p["snr_major"], "M", "-")])
         for c in "brz" for s in (1, 2, 3)] + [

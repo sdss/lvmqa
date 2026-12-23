@@ -30,6 +30,37 @@ def parse_int_list(tokens: Optional[Sequence[str]]) -> Optional[List[int]]:
     return sorted(set(out))
 
 
+def parse_int_ranges(tokens: Optional[Sequence[str]]) -> Optional[List[tuple]]:
+    """'1,2 5-7 61200-' -> [(1, 1), (2, 2), (5, 7), (61200, None)]: inclusive intervals, 'a-' is
+    open-ended (no upper limit). None if no tokens."""
+    if not tokens:
+        return None
+    out: List[tuple] = []
+    for tok in tokens:
+        for part in str(tok).replace(";", ",").split(","):
+            part = part.strip()
+            if not part:
+                continue
+            if part.endswith("-") and part[:-1].strip().isdigit():
+                out.append((int(part[:-1]), None))
+            elif "-" in part[1:]:
+                a, b = (int(x) for x in part.split("-", 1))
+                out.append((min(a, b), max(a, b)))
+            else:
+                out.append((int(part), int(part)))
+    return out
+
+
+def in_ranges(values, ranges) -> "np.ndarray":
+    """Boolean mask: value inside any of the inclusive intervals (hi None = no upper limit)."""
+    import numpy as np
+    v = np.asarray(values).astype(np.int64)
+    m = np.zeros(v.shape, dtype=bool)
+    for lo, hi in ranges:
+        m |= (v >= lo) & (True if hi is None else (v <= hi))
+    return m
+
+
 def parse_metric_options(items: Optional[Sequence[str]]) -> Dict[str, Dict]:
     """['qa_fit_consistency.min_snr=3', ...] -> {'qa_fit_consistency': {'min_snr': 3}}"""
     opts: Dict[str, Dict] = {}

@@ -645,13 +645,24 @@ def _ranges(vals) -> str:
     return ", ".join(out)
 
 
+def _ranges_short(vals, max_items: int = 8) -> str:
+    """Compact form of a long request: up to max_items ranges as in _ranges, otherwise
+    'N values, min-max (in K ranges)' (no long lists in the report header)."""
+    r = _ranges(vals)
+    items = r.split(", ") if r else []
+    if len(items) <= max_items:
+        return r
+    v = sorted({int(x) for x in vals})
+    return f"{len(v)} values, {v[0]}-{v[-1]} (in {len(items)} ranges)"
+
+
 def selection_text(sel) -> str:
     parts = []
     for k, v in (sel or {}).items():
         if v is None or v is False or v == "" or (hasattr(v, "__len__") and not isinstance(v, str) and len(v) == 0):
             continue
         if isinstance(v, (list, tuple, np.ndarray)) and len(v) and all(isinstance(x, (int, np.integer)) for x in v):
-            parts.append(f"{k}: {_ranges(v)}")
+            parts.append(f"{k}: {_ranges_short(v)}")
         elif v is True:
             parts.append(k)
         else:

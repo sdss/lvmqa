@@ -315,14 +315,18 @@ def finalize_records(records: List[Dict[str, Any]], metrics: List[Metric], cfg: 
             r["timing"][m.name] = r["timing"].get(m.name, 0.0) + dt
             if rr.note:
                 r["notes"][m.name] = rr.note
-    summarize_records(records, metrics)
+    summarize_records(records, metrics, no_dap=bool(getattr(cfg, "no_dap", False)))
     for r in records:
         r.pop("payloads", None)
 
 
-def summarize_records(records: List[Dict[str, Any]], metrics: List[Metric]) -> None:
-    """(Re)compute all summary metrics of every record from the component flags / values / notes."""
+def summarize_records(records: List[Dict[str, Any]], metrics: List[Metric], no_dap: Optional[bool] = None) -> None:
+    """(Re)compute all summary metrics of every record from the component flags / values / notes.
+    no_dap: run without DAP products (summaries needing the DAP -> UNDEFINED; v1.16)."""
     summaries = [m for m in metrics if m.summary]
+    if no_dap is not None:
+        for m in summaries:
+            m.run_no_dap = bool(no_dap)
     for r in records:
         results = {name: MetricResult(QAFlag(f), r["values"].get(name, {}), r["notes"].get(name, ""))
                    for name, f in r["flags"].items() if name not in {m.name for m in summaries}}

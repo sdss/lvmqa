@@ -36,6 +36,8 @@ slot: they enter the bitmask only through the summary flag qa_obs.
     23    qa_stars           Science summary
     24    qa_abs_calibration Science summary
     25    qa_general_drp     Science summary
+    26    qa_gradient        DAP quality (multi-exposure)
+    27    qa_sky_oi          DRP quality ([OI]6300 sky line, v1.16)
     -     qa_status          Tile status (information: status_auroral/bright/faint/sp)
 """
 
@@ -50,6 +52,7 @@ from . import drp_absflux  # noqa: F401
 from . import drp_relflux  # noqa: F401
 from . import drp_skyline  # noqa: F401
 from . import drp_skycont  # noqa: F401
+from . import drp_sky_oi  # noqa: F401
 from . import drp_flatfield  # noqa: F401
 from . import drp_wavecal  # noqa: F401
 from . import drp_lsf  # noqa: F401

@@ -138,7 +138,11 @@ def _incomplete(m, v, flag, note):
     if frac[wc] > p["major_frac_lost_channel"] or ms > p["major_frac_lost_spec"]:
         return M, f"{frac[wc]:.0%} fibers lost in {wc}, worst spectrograph {ms:.0%}", {}
     notes, fl = [], G
-    if not bool(v["dap_found"]):
+    nd = str(v.get("no_dap_run", "")).strip() in ("True", "1", "true")    # missing / old runs: False
+    dap_expected = not (getattr(m, "run_no_dap", False) or nd)
+    if not dap_expected:
+        pass                                  # --no-dap run (header NODAP or value no_dap_run): no DAP checks
+    elif not bool(v["dap_found"]):
         fl = W
         notes.append("DAP missing")
     elif not bool(v["dap_output_found"]):
@@ -148,7 +152,7 @@ def _incomplete(m, v, flag, note):
         fl = W
         notes.append(f"{_f(v['frac_lost']):.1%} science fibers lost")
     cov = _f(v["dap_coverage"])
-    if _ok(cov) and cov < p["min_dap_coverage"]:
+    if dap_expected and _ok(cov) and cov < p["min_dap_coverage"]:
         fl = W
         notes.append(f"DAP coverage {cov:.1%}")
     return fl, ", ".join(notes), {}
@@ -239,18 +243,20 @@ def _relflux(m, v, flag, note):
     return fl, nt, upd
 
 
-@classifier("qa_skyline_sub", params=("bad_all_lines", "bad_any", "warn_any"))
+@classifier("qa_skyline_sub", params=("bad_all_lines", "bad_any", "warn_any", "nsig", "relevance"))
 def _skyline(m, v, flag, note):
     from .metrics.drp_skyline import SKY_LINES, SPECS
     flags, maxabs, upd = {}, {}, {}
     for s in SPECS:
         r = {k: _f(v.get(f"{k}_sp{s}")) for k in SKY_LINES}
+        z = {k: _f(v.get(f"{k}_z_sp{s}")) for k in SKY_LINES}     # NaN before v1.16 -> no gate
+        q = {k: _f(v.get(f"{k}_q_sp{s}")) for k in SKY_LINES}
         if not any(_ok(x) for x in r.values()):
             flags[s] = U
         else:
-            flags[s] = m.classify(r)
-            maxabs[s] = max(abs(r[k]) for k in SKY_LINES if k != "OI5577" and _ok(r[k])) if any(
-                _ok(r[k]) for k in SKY_LINES if k != "OI5577") else 0.0
+            flags[s] = m.classify(r, z, q)
+            act = [abs(r[k]) for k in SKY_LINES if k != "OI5577" and _ok(r[k]) and m.gated(z[k], q[k])]
+            maxabs[s] = max(act) if act else 0.0
         upd[f"flag_sp{s}"] = FLAG_LABELS[flags[s]]
     defined = {s: f for s, f in flags.items() if f != U}
     if not defined:
@@ -259,6 +265,19 @@ def _skyline(m, v, flag, note):
     f = defined[worst]
     nt = "" if f == G else f"sp{worst}: " + ", ".join(f"{k}={_f(v.get(f'{k}_sp{worst}')):+.2f}" for k in SKY_LINES)
     upd.update(worst_spec=int(worst))
+    return f, nt, upd
+
+
+@classifier("qa_sky_oi", params=("warn_rel", "major_rel", "nsig", "relevance", "consist_tol"))
+def _sky_oi(m, v, flag, note):
+    from .metrics.drp_sky_oi import SPECS, classify_exposure
+    sp = {s: (_f(v.get(f"a_rel_sp{s}")), _f(v.get(f"a_snr_sp{s}")), _f(v.get(f"a_noise_sp{s}"))) for s in SPECS}
+    if not any(_ok(x[0]) for x in sp.values()):
+        return None
+    f, nt, cause, worst, maxabs, flags = classify_exposure(m.params, sp, _f(v.get("a_rel")), _f(v.get("floor_rel")),
+                                                           _f(v.get("skyfib_rel")))
+    upd = {f"flag_sp{s}": FLAG_LABELS[flags[s]] for s in SPECS}
+    upd.update(worst_spec=worst, max_abs_rel=maxabs, cause=cause)
     return f, nt, upd
 
 
@@ -644,7 +663,8 @@ def recalculate(drp_version: str, dap_version: Optional[str] = None, *, tag: Opt
                 metric_options: Optional[Dict[str, Dict[str, Any]]] = None, output_dir=None,
                 write: bool = True, html: bool = True, pdf: bool = False, suffix: str = "_recalculated",
                 check: bool = False, pdf_n: int = 5, pdf_seed: int = 1, nproc: int = 3, xlsx: bool = False,
-                html_detail: Optional[bool] = None, hist_pdf: bool = False, exposure_file=None, **paths):
+                html_detail: Optional[bool] = None, hist_pdf: bool = False, exposure_file=None,
+                expnums=None, mjds=None, tileids=None, **paths):
     """Re-derive all flags from the stored measurements (no SFrame / DAP access); returns
     (QAResult, changes table). Writes <base><suffix>.*; the diagnostics PDF (re-reads the data of
     the plotted exposures) only if ``pdf``."""
@@ -660,10 +680,35 @@ def recalculate(drp_version: str, dap_version: Optional[str] = None, *, tag: Opt
     base = Path(cfg.output_dir) / output_basename(cfg, tag)
     qa = Table.read(f"{base}.fits", hdu="QA")
     supl = Table.read(f"{base}_supl.fits", hdu="SUPL")
+    # subset (v1.16): expnums / mjds / tileids as interval lists [(lo, hi or None)] or strings
+    # ('61200-', '5000-5100 6000') combined with AND
+    sel_req = {}
+    if expnums or mjds or tileids:
+        from .cli import in_ranges, parse_int_ranges
+        keep = np.ones(len(qa), dtype=bool)
+        for col, req in (("expnum", expnums), ("mjd", mjds), ("tileid", tileids)):
+            if not req:
+                continue
+            rng = parse_int_ranges(req.split() if isinstance(req, str) else req) \
+                if isinstance(req, str) or (len(req) and not isinstance(req[0], tuple)) else req
+            keep &= in_ranges(qa[col], rng)
+            sel_req[col + "s"] = " ".join(f"{lo}-" if hi is None else (str(lo) if lo == hi else f"{lo}-{hi}")
+                                         for lo, hi in rng)
+        exps = set(int(e) for e in qa["expnum"][keep])
+        log.info("subset: %d of %d exposures (%s)", int(keep.sum()), len(qa),
+                 "; ".join(f"{k}: {v}" for k, v in sel_req.items()))
+        qa = qa[keep]
+        supl = supl[np.isin(np.asarray(supl["expnum"]).astype(int), list(exps))]
+        if not len(qa):
+            raise ValueError("no exposure left after the --expnums / --mjds / --tileids selection")
     present = set(qa.colnames) | {c for c in supl.colnames}
     mlist = [m for m in build_metrics(None, cfg.metric_options)
              if m.name in qa.colnames or (m.status and any(c.startswith(m.short + "_") for c in supl.colnames))]
     names = {m.name for m in mlist}
+    from .diagnostics import _inputs_from_header
+    _inputs_from_header(cfg, base)   # non-standard inputs of the run (SFrame pattern, no DAP, ...) first
+    for m in mlist:
+        m.run_no_dap = bool(getattr(cfg, "no_dap", False))   # used by the qa_incomplete classifier (v1.16)
     by_e = {int(r["expnum"]): r for r in qa}
     records, changes = [], []
     tcols = [c for c in supl.colnames if c.startswith("time_")]
@@ -697,7 +742,7 @@ def recalculate(drp_version: str, dap_version: Optional[str] = None, *, tag: Opt
         old_summ = {m.name: LABEL_TO_FLAG.get(str(qrow[m.name]), U) for m in mlist if m.summary}
         records.append((rec, qrow, old_summ))
     recs = [r for r, _, _ in records]
-    summarize_records(recs, mlist)
+    summarize_records(recs, mlist, no_dap=bool(getattr(cfg, "no_dap", False)))
     for rec, qrow, _ in records:
         for m in mlist:
             if m.name in qa.colnames:
@@ -719,7 +764,7 @@ def recalculate(drp_version: str, dap_version: Optional[str] = None, *, tag: Opt
     from .diagnostics import _inputs_from_header
     _inputs_from_header(cfg, base)   # carry the non-standard inputs (SFrame pattern etc.) over
     result = QAResult(table=table, metrics=mlist, config=cfg,
-                      selection={"recalculated_from": f"{base.name}.fits",
+                      selection={"recalculated_from": f"{base.name}.fits", **sel_req,
                                  **({"exposure_file": str(exposure_file), "groups": group_counts_text(rows)}
                                     if exposure_file else {}),
                                  "overrides": str(metric_options or {}),
@@ -766,6 +811,10 @@ def main(argv=None, prog=None):
     ap.add_argument("--xlsx", action="store_true", help="also write the XLSX copies of the tables")
     ap.add_argument("--pdf", action="store_true",
                     help="also regenerate the diagnostics PDF for the recalculated flags (re-reads the data)")
+    sg = ap.add_argument_group("subset (combined with AND; lists / ranges, 'a-' = no upper limit)")
+    sg.add_argument("--expnums", nargs="+", metavar="N", help="e.g. 40000-41000 52000")
+    sg.add_argument("--mjds", nargs="+", metavar="N", help="e.g. 61200-")
+    sg.add_argument("--tileids", nargs="+", metavar="N", help="e.g. 1039500-1049900")
     ap.add_argument("--exposure-file", metavar="TOML", default=None,
                     help="(re)assign the exposure groups from this TOML file (others: 'all')")
     ap.add_argument("--hist-pdf", action="store_true",
@@ -801,10 +850,10 @@ def main(argv=None, prog=None):
                         mname, par)
         opts.setdefault(mname, {})[par] = val
     paths = {k: getattr(a, k) for k in ("redux_dir", "analysis_dir", "drpall_file", "cache_dir") if getattr(a, k)}
-    res, ch = recalculate(a.drp_version, a.dap_version, tag=a.tag, metric_options=opts, output_dir=a.output_dir,
-                          html=not a.no_html, pdf=a.pdf, suffix=a.suffix, check=a.check,
-                          html_detail=True if a.html_detail else None, hist_pdf=a.hist_pdf, exposure_file=a.exposure_file,
-                          pdf_n=a.n, pdf_seed=a.seed, nproc=a.nproc, xlsx=a.xlsx, **paths)
+    try:
+        res, ch = _recalc_cli(a, opts, paths)
+    except ValueError as exc:      # empty subset, empty suffix
+        ap.error(str(exc))
     from collections import Counter
     print(f"{len(ch)} flag change(s): " + ", ".join(f"{k}: {n}" for k, n in Counter(ch["metric"]).most_common()))
     if a.check:
@@ -813,6 +862,14 @@ def main(argv=None, prog=None):
     for k, p in res.files.items():
         print(f"  {k:10s} {p}")
     return 0
+
+
+def _recalc_cli(a, opts, paths):
+    return recalculate(a.drp_version, a.dap_version, tag=a.tag, metric_options=opts, output_dir=a.output_dir,
+                          html=not a.no_html, pdf=a.pdf, suffix=a.suffix, check=a.check,
+                          html_detail=True if a.html_detail else None, hist_pdf=a.hist_pdf, exposure_file=a.exposure_file,
+                          expnums=a.expnums, mjds=a.mjds, tileids=a.tileids,
+                          pdf_n=a.n, pdf_seed=a.seed, nproc=a.nproc, xlsx=a.xlsx, **paths)
 
 
 if __name__ == "__main__":

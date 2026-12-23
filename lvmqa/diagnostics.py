@@ -747,7 +747,93 @@ def ex_lineratios(ctx, r, cls):
     return p
 
 
+def ex_sky_oi(ctx, r, cls):
+    """[OI]6300 sky-line residual. Main plot: median residual of the faintest-Halpha 20% of the
+    science fibers (the fibers the floor uses; all fibers dotted for comparison), of the SkyE and of
+    the SkyW fibers, each normalised to the peak of its own sky model, over the sky profile. Inset:
+    the method itself - residual R/S per science fiber vs Halpha/S, coloured by spectrograph, with
+    the fitted line (intercept a = flagged value), the sky-telescope estimate and the floor."""
+    from .metrics.drp_sky_oi import CONT, LINE, measure
+    m = _minst("qa_sky_oi", ctx.cfg)
+    pr = m.params
+    d = measure(ctx, pr)
+    w, fl, sk, tel, good, sci, smed = d["w"], d["fl"], d["sk"], d["tel"], d["good"], d["sci"], d["smed"]
+    a_rel, b_rel = _f(r.get("sky_oi_a_rel", np.nan)), _f(r.get("sky_oi_b", np.nan))
+    skyfib, floor = _f(r.get("sky_oi_skyfib_rel", np.nan)), _f(r.get("sky_oi_floor_rel", np.nan))
+    p = _panel(f"[OI]6300: a/S {a_rel:+.2f} (sp1 {_f(r.get('sky_oi_a_rel_sp1', np.nan)):+.2f}, "
+               f"sp2 {_f(r.get('sky_oi_a_rel_sp2', np.nan)):+.2f}, sp3 {_f(r.get('sky_oi_a_rel_sp3', np.nan)):+.2f}); "
+               f"sky fibers {skyfib:+.2f}; floor {floor:+.2f}; {_s(r.get('sky_oi_cause', ''), '')}",
+               ylabel="flux / peak of the own sky model", legend_loc="upper left")
+    mc = np.zeros(w.size, bool)
+    for c0, c1 in CONT:
+        mc |= (w >= c0) & (w <= c1)
+    sel = (w >= 6284.0) & (w <= 6324.0)
+
+    def stack(rows):
+        f, s_ = _nanmed(fl[rows]), _nanmed(sk[rows])
+        ok_f, ok_s = mc & np.isfinite(f), mc & np.isfinite(s_)
+        if ok_f.sum() < 3 or ok_s.sum() < 3:
+            return None
+        f = f - np.interp(w, w[ok_f], f[ok_f])
+        s_ = s_ - np.interp(w, w[ok_s], s_[ok_s])
+        norm = np.nanmax(s_[(w >= LINE[0]) & (w <= LINE[1])])
+        return (f / norm, s_ / norm) if np.isfinite(norm) and norm > 0 else None
+
+    H = d["H"]
+    okH = np.isfinite(H)
+    faint = sci[okH][H[okH] <= np.percentile(H[okH], 100 * pr["faint_frac"])] if okH.sum() >= 10 else sci
+    st = stack(faint)
+    if st is not None:
+        p["curves"].append((w[sel], st[1][sel], "sky model (faint fibers)", dict(color="0.65")))
+        p["curves"].append((w[sel], st[0][sel], f"science, faintest-Ha {pr['faint_frac']:.0%} (n={faint.size})",
+                            dict(color="k", lw=1.1)))
+    sa = stack(sci)
+    if sa is not None:
+        p["curves"].append((w[sel], sa[0][sel], "science, all fibers", dict(color="0.35", lw=0.7, ls=":")))
+    for t, col in (("SkyE", "#2a78d6"), ("SkyW", "#eb6834")):
+        rows = np.where((tel == t) & good)[0]
+        if rows.size:
+            s2 = stack(rows)
+            if s2 is not None:
+                p["curves"].append((w[sel], s2[0][sel], f"{t} fibers", dict(color=col, lw=0.8)))
+    p["spans"].append(LINE)
+    p["hlines"].append(0.0)
+
+    # inset: per-fiber residual vs Halpha (what the intercept is fitted to)
+    if np.isfinite(smed) and smed > 0:
+        x, y = H / smed, d["R"][sci] / smed
+        ok = np.isfinite(x) & np.isfinite(y)
+        if ok.sum() >= 10:
+            xl = np.percentile(x[ok], [2, 98])
+            yl = np.percentile(y[ok], [1, 99])
+            refs = [v_ for v_ in (a_rel, skyfib, floor, 0.0) if np.isfinite(v_)]
+            ylo, yhi = min(yl[0], min(refs)), max(yl[1], max(refs))
+            pad = 0.15 * (yhi - ylo or 0.2)
+            x0 = min(0.0, xl[0])
+            pts = []
+            for k, col in ((1, "#2a78d6"), (2, "#eb6834"), (3, "#1baf7a")):
+                mm = ok & (d["specid"] == k)
+                if mm.any():
+                    pts.append((x[mm], y[mm], dict(s=0.6, color=col, alpha=0.5, lw=0, label=f"sp{k}")))
+            lines = []
+            if np.isfinite(a_rel) and np.isfinite(b_rel):
+                xx = np.array([x0, xl[1]])
+                lines.append((xx, a_rel + b_rel * xx, dict(color="k", lw=0.8, label=f"fit, a={a_rel:+.2f}")))
+            if np.isfinite(floor):
+                xf = float(np.median(x[ok][x[ok] <= np.percentile(x[ok], 100 * pr["faint_frac"])]))
+                lines.append(([xf], [floor], dict(color="k", marker="s", ms=2.5, ls="none", mfc="w", label="floor")))
+            hl = [(0.0, dict(color="0.6", lw=0.4))]
+            if np.isfinite(skyfib):
+                hl.append((skyfib, dict(color="m", lw=0.7, ls="--", label="sky fibers")))
+            p["inset"] = dict(rect=[0.60, 0.22, 0.38, 0.50], points=pts, lines=lines, hlines=hl,
+                              xlabel="Halpha / S", ylabel="R(6300) / S",
+                              xlim=(x0 - 0.05 * (xl[1] - x0), xl[1] + 0.05 * (xl[1] - x0)), ylim=(ylo - pad, yhi + pad),
+                              legend=True)
+    return p
+
+
 EXTRACTORS = {
+    "qa_sky_oi": ex_sky_oi,
     "qa_lineratios": ex_lineratios, "qa_skyline_sub": ex_skyline, "qa_skycont_sub": ex_skycont, "qa_flatfield": ex_flatfield,
     "qa_relflux_br": ex_relflux_br, "qa_relflux_rz": ex_relflux_rz,
     "qa_wavecal_b": ex_wavecal_b, "qa_wavecal_r": ex_wavecal_r, "qa_wavecal_z": ex_wavecal_z,
@@ -824,7 +910,27 @@ def _draw(ax, p, cls):
     ax.yaxis.get_offset_text().set_fontsize(5.5)
     ax.set_xlabel(p["xlabel"], fontsize=6)
     if p["curves"]:
-        ax.legend(fontsize=4.8, loc="best", frameon=False)
+        ax.legend(fontsize=4.8, loc=p.get("legend_loc", "best"), frameon=False)
+    ins = p.get("inset")
+    if ins:                                  # small second plot inside the panel (v1.16, qa_sky_oi)
+        a = ax.inset_axes(ins.get("rect", [0.62, 0.30, 0.36, 0.50]))
+        for x, y, st in ins.get("points", []):
+            a.scatter(x, y, rasterized=True, **st)
+        for x, y, st in ins.get("lines", []):
+            a.plot(x, y, **st)
+        for h, st in ins.get("hlines", []):
+            a.axhline(h, **st)
+        if ins.get("xlim"):
+            a.set_xlim(*ins["xlim"])
+        if ins.get("ylim"):
+            a.set_ylim(*ins["ylim"])
+        a.tick_params(labelsize=4.2, length=2, pad=1)
+        a.set_xlabel(ins.get("xlabel", ""), fontsize=4.5, labelpad=1)
+        a.set_ylabel(ins.get("ylabel", ""), fontsize=4.5, labelpad=1)
+        if ins.get("legend"):                 # above the inset, so it never covers the points
+            a.legend(fontsize=3.6, loc="lower left", bbox_to_anchor=(0.0, 1.0), ncol=3, frameon=False,
+                     markerscale=2.5, handlelength=1.2, columnspacing=0.8, borderaxespad=0.1)
+        a.patch.set_alpha(0.9)
     for s_ in ax.spines.values():
         s_.set_color(CCOL[cls])
         s_.set_linewidth(1.5)
@@ -1157,6 +1263,11 @@ def _fluxmap_page(pdf, qa, supl, cfg, max_panels=6, coords=None, nproc=1, max_la
     plt.close(fig)
 
 
+def _map_src(cfg):
+    from .metrics.dap_fluxmap import map_source
+    return map_source(cfg)
+
+
 def _gradient_page(pdf, qa, supl, cfg, n_examples=4, seed=1):
     """qa_gradient page (v1.15). Top: Halpha maps of example exposures in the IFU frame (largest
     significant spread among MAJOR, then WARNING, then a random GOOD one; maps from the Halpha map
@@ -1297,7 +1408,7 @@ def _gradient_page(pdf, qa, supl, cfg, n_examples=4, seed=1):
     a3.axis("off")
     fig.suptitle("qa_gradient: Halpha flux-scale offsets of the spectrograph sectors (examples) and run overview",
                  fontsize=10)
-    fig.text(0.04, 0.42, "examples: map = log F(Halpha) (DAP NP) in the IFU frame, dashed = sector boundaries; "
+    fig.text(0.04, 0.42, f"examples: map = log F(Halpha) ({'SFrame' if _map_src(cfg) == 'sframe' else 'DAP NP'}) in the IFU frame, dashed = sector boundaries; "
              "sector offsets (sum 0) and boundary jumps d (log F_b/F_a across the boundary, sky structure "
              "removed with control pairs) in dex", fontsize=6.5, color="0.3")
     pdf.savefig(fig, dpi=200)
@@ -1515,17 +1626,22 @@ def make_pdf(drp_version, dap_version=None, n=5, seed=1, nproc=3, out=None, tag=
         log.info("diagnostics PDF: %d histogram pages of the other metrics in %.1f s", nh, time.time() - t0)
         t0 = time.time()
         coords = {e: (float(r.get("sci_ra", np.nan)), float(r.get("sci_dec", np.nan))) for e, r in rows.items()}
-        try:
-            _fluxmap_overview(pdf, qa, supl)
-        except Exception as exc:  # noqa: BLE001
-            log.warning("diagnostics PDF: fluxmap overview failed: %s", exc)
-        _fluxmap_page(pdf, qa, supl, cfg, coords=coords, nproc=nproc)
-        _hist(pdf, "qa_fluxmap", cfg, qa, supl)
-        try:
-            _gradient_page(pdf, qa, supl, cfg, seed=seed)
-        except Exception as exc:  # noqa: BLE001
-            log.warning("diagnostics PDF: qa_gradient page failed: %s", exc)
-        _hist(pdf, "qa_gradient", cfg, qa, supl)
+        if "qa_fluxmap" in qa.colnames and "fluxmap_s_dex" in supl.colnames:   # runs without qa_fluxmap: no pages
+            try:
+                _fluxmap_overview(pdf, qa, supl)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("diagnostics PDF: fluxmap overview failed: %s", exc)
+            try:
+                _fluxmap_page(pdf, qa, supl, cfg, coords=coords, nproc=nproc)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("diagnostics PDF: fluxmap map page failed: %s", exc)
+            _hist(pdf, "qa_fluxmap", cfg, qa, supl)
+        if "qa_gradient" in qa.colnames:
+            try:
+                _gradient_page(pdf, qa, supl, cfg, seed=seed)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("diagnostics PDF: qa_gradient page failed: %s", exc)
+            _hist(pdf, "qa_gradient", cfg, qa, supl)
         log.info("diagnostics PDF: fluxmap page in %.1f s", time.time() - t0)
     return out
 

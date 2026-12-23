@@ -83,16 +83,48 @@ def _payload_from_dap(path) -> dict:
 # and validated against the size and mtime of the DAP file. Saves re-reading the DAP files for
 # the context tiles of later runs and for the fluxmap page of the diagnostics PDF.
 _MAP_KEYS = ("ra", "dec", "flux", "eflux")
+_OPT_KEYS = ("fiberid", "spec")          # SFrame maps (v1.16)
+
+
+def map_source(cfg) -> str:
+    """Halpha maps from the DAP ('dap', always the default, also in --no-dap runs: then UNDEFINED) or
+    from the SFrame ('sframe', module _halpha) only when explicitly requested with
+    --set qa_fluxmap.halpha_source=sframe. One source per run (never mixed: units, [NII] / stellar
+    absorption treatment differ); qa_gradient follows qa_fluxmap."""
+    opt = str(((getattr(cfg, "metric_options", None) or {}).get("qa_fluxmap", {}) or {})
+              .get("halpha_source", "dap")).lower()
+    return "sframe" if opt == "sframe" else "dap"
+
+
+def _ew_min(cfg) -> float:
+    return float(((getattr(cfg, "metric_options", None) or {}).get("qa_fluxmap", {}) or {}).get("halpha_ew_min", 50.0))
+
+
+def _method(cfg) -> str:
+    """Identifies how a cached map was made (SFrame maps are recomputed when it changes)."""
+    return "dap" if map_source(cfg) == "dap" else f"sframe-ew{_ew_min(cfg):g}"
+
+
+def _src_path(cfg, tileid, mjd, expnum) -> Path:
+    from ..paths import dap_path, sframe_path
+    fn = sframe_path if map_source(cfg) == "sframe" else dap_path
+    return Path(fn(cfg, int(tileid), int(mjd), int(expnum)))
 
 
 def has_halpha_map(cfg, tileid, mjd, expnum) -> bool:
-    """DAP file or cached Halpha map available."""
-    from ..paths import dap_path
-    return Path(dap_path(cfg, int(tileid), int(mjd), int(expnum))).is_file() or _cache_file(cfg, expnum).is_file()
+    """Source file (DAP or SFrame, see map_source) or cached Halpha map available."""
+    return _src_path(cfg, tileid, mjd, expnum).is_file() or _cache_file(cfg, expnum).is_file()
 
 
 def _cache_file(cfg, expnum) -> Path:
-    return Path(cfg.cache_dir) / "halpha_maps" / f"{cfg.drp_version}_{cfg.dap_label}" / f"{int(expnum):08d}.npz"
+    label = "sframe" if map_source(cfg) == "sframe" else cfg.dap_label
+    return Path(cfg.cache_dir) / "halpha_maps" / f"{cfg.drp_version}_{label}" / f"{int(expnum):08d}.npz"
+
+
+def _load(z) -> dict:
+    out = {k: np.array(z[k]) for k in _MAP_KEYS}
+    out.update({k: np.array(z[k]) for k in _OPT_KEYS if k in z.files})
+    return out
 
 
 def save_halpha_map(cfg, expnum, payload, src) -> None:
@@ -102,18 +134,19 @@ def save_halpha_map(cfg, expnum, payload, src) -> None:
         cf = _cache_file(cfg, expnum)
         cf.parent.mkdir(parents=True, exist_ok=True)
         tmp = cf.with_name(f".{cf.stem}.{os.getpid()}.tmp.npz")
-        np.savez(tmp, src_size=st.st_size, src_mtime=st.st_mtime,
-                 **{k: np.asarray(payload[k], np.float32) for k in _MAP_KEYS})
+        np.savez(tmp, src_size=st.st_size, src_mtime=st.st_mtime, method=_method(cfg),
+                 **{k: np.asarray(payload[k], np.float32) for k in _MAP_KEYS},
+                 **{k: np.asarray(payload[k]) for k in _OPT_KEYS if k in payload})
         os.replace(tmp, cf)
     except Exception as exc:  # noqa: BLE001 - the cache is optional
         log.debug("qa_fluxmap: cannot cache Halpha map of %s: %s", expnum, exc)
 
 
 def halpha_map(cfg, tileid, mjd, expnum, path=None):
-    """Halpha map {ra, dec, flux, eflux} of an exposure: from the cache if it is up to date,
-    otherwise from the DAP file (then cached). None if the DAP file does not exist."""
-    from ..paths import dap_path
-    path = Path(path) if path is not None else Path(dap_path(cfg, int(tileid), int(mjd), int(expnum)))
+    """Halpha map {ra, dec, flux, eflux[, fiberid, spec]} of an exposure: from the cache if it is up
+    to date, otherwise from the source file (DAP or SFrame, see map_source; then cached). None if the
+    source file does not exist and nothing is cached."""
+    path = Path(path) if path is not None else _src_path(cfg, tileid, mjd, expnum)
     cf = _cache_file(cfg, expnum)
     try:
         st = path.stat()
@@ -122,18 +155,23 @@ def halpha_map(cfg, tileid, mjd, expnum, path=None):
         if cf.is_file():
             try:
                 with np.load(cf) as z:
-                    return {k: np.array(z[k]) for k in _MAP_KEYS}
+                    return _load(z)
             except Exception:  # noqa: BLE001
                 return None
         return None
     if cf.is_file():
         try:
             with np.load(cf) as z:
-                if int(z["src_size"]) == st.st_size and float(z["src_mtime"]) == st.st_mtime:
-                    return {k: np.array(z[k]) for k in _MAP_KEYS}
+                meth = str(z["method"]) if "method" in z.files else "dap"
+                if int(z["src_size"]) == st.st_size and float(z["src_mtime"]) == st.st_mtime and meth == _method(cfg):
+                    return _load(z)
         except Exception:  # noqa: BLE001 - corrupt / partial cache file: re-read
             pass
-    pl = _payload_from_dap(path)
+    if map_source(cfg) == "sframe":
+        from ._halpha import sframe_halpha
+        pl = sframe_halpha(path, ew_min=_ew_min(cfg))
+    else:
+        pl = _payload_from_dap(path)
     save_halpha_map(cfg, expnum, pl, path)
     return pl
 
@@ -171,8 +209,8 @@ class FluxMap(Metric):
     group = GROUP_DAP
     title = "Multi-tile Halpha flux consistency"
     description = ("Prototype: flux-scale offset of the exposure relative to overlapping neighbouring "
-                   "tiles from the DAP Halpha maps (robust overlap-graph solution)")
-    requires = ("dap", "drpall")
+                   "tiles from the DAP Halpha maps (SFrame Halpha only with halpha_source=sframe; robust overlap-graph solution)")
+    requires = ("dap", "drpall", "sframe_data")
     defaults = dict(rings=2, spacing_deg=0.42, match_radius=20.0, min_snr=5.0, min_match=10,
                     warn_dex=0.04, major_dex=0.10, nsig=3.0, loss="tukey", max_context=300,
                     pattern="auto", pattern_min_nodes=30, pattern_min_edges=50,
@@ -185,7 +223,9 @@ class FluxMap(Metric):
                     add_sigma=0.0,          # v1.15: additive Halpha uncertainty (flux/fiber) in the significance ('auto'); off
                     error_scale="auto",     # v1.15: kappa = NMAD(l / e_l) of the run (>= 1) scales the errors
                     iterate=True,           # v1.15: second pass without the first-pass MAJOR anchors ...
-                    local_radius2=1.5)      # ... and with this reference radius [deg]
+                    local_radius2=1.5,      # ... and with this reference radius [deg]
+                    halpha_source="dap",    # v1.16: 'dap' (default, also for --no-dap runs) / 'sframe' (explicit only)
+                    halpha_ew_min=50.0)     # v1.16: SFrame maps: fibers with Halpha EW < this [A] not used
     values = (
         ValueSpec("s_dex", "f8", "", "Flux-scale offset log10(F / F_neighbours) [dex]"),
         ValueSpec("e_s_dex", "f8", "", "Uncertainty of s_dex [dex]"),
@@ -213,6 +253,7 @@ class FluxMap(Metric):
         ValueSpec("pattern", "U8", "", "IFU-internal pattern fitted (dipole / none)"),
         ValueSpec("dipole_dex", "f8", "", "Common IFU dipole amplitude (edge offset towards dipole_pa) [dex] (run value)"),
         ValueSpec("dipole_pa", "f8", "", "Direction of the brighter IFU side, IFU frame (deg E of N + sci_pa) (run value)"),
+        ValueSpec("halpha_source", "U6", "", "Source of the Halpha maps: dap / sframe (v1.16)"),
     )
     main_value = "local_dex"
 
@@ -227,10 +268,14 @@ class FluxMap(Metric):
             "WARNING": f"|l| > {p['warn_dex']:g} dex, or > half of the overlaps rejected as inconsistent",
             "MAJOR ISSUE": (f"|l| > {p['major_dex']:g} dex (capped at WARNING if an additive Halpha term explains the "
                             f"offset and the flux scale is consistent)"),
-            "UNDEFINED": "No DAP file or no overlapping neighbour tile",
+            "UNDEFINED": "No DAP file (or no SFrame with halpha_source=sframe) or no overlapping neighbour tile",
         }
 
     def collect(self, ctx):
+        if map_source(ctx.cfg) == "sframe":          # v1.16: Halpha from the SFrame (no DAP)
+            if not ctx.has_sframe:
+                return None
+            return halpha_map(ctx.cfg, ctx.tileid, ctx.mjd, ctx.expnum, ctx.sframe_file)
         if not ctx.has_dap:
             return None
         pt = ctx.dap_table("PT")
@@ -242,6 +287,13 @@ class FluxMap(Metric):
         return pl
 
     def compute_multi(self, payloads, cfg, drpall, shared=None):
+        out = self._compute_multi(payloads, cfg, drpall, shared)
+        src = map_source(cfg)
+        for r in out.values():
+            r.values["halpha_source"] = src
+        return out
+
+    def _compute_multi(self, payloads, cfg, drpall, shared=None):
         from ..multitile.fluxmap import (Node, additive_sigma, build_edges, classify_node, decompose,
                                          local_offsets, night_offsets, solve)
         from ..paths import dap_path
@@ -260,7 +312,8 @@ class FluxMap(Metric):
             own[e] = len(nodes)
             nodes.append(Node(str(e), *(np.asarray(pl[k], float) for k in ("ra", "dec", "flux", "eflux")),
                               pa=float(np.nan_to_num(pa_of.get(int(e), 0.0))), mjd=int(mjd_of.get(int(e), -1))))
-        out = {e: self.result(QAFlag.UNDEFINED, note="no DAP file") for e in payloads}
+        src = map_source(cfg)
+        out = {e: self.result(QAFlag.UNDEFINED, note="no DAP file" if src == "dap" else "no SFrame") for e in payloads}
         if not nodes:
             return out
         # context exposures from drpall around the processed tiles
@@ -275,8 +328,8 @@ class FluxMap(Metric):
             cand = [i for i in np.where(near)[0] if int(drpall["expnum"][i]) not in payloads]
             for i in cand[:p["max_context"]]:
                 row = drpall[i]
-                f = dap_path(cfg, int(row["tileid"]), int(row["mjd"]), int(row["expnum"]))
-                if not Path(f).is_file():
+                f = _src_path(cfg, int(row["tileid"]), int(row["mjd"]), int(row["expnum"]))
+                if not Path(f).is_file() and not _cache_file(cfg, int(row["expnum"])).is_file():
                     continue
                 try:
                     pl = halpha_map(cfg, int(row["tileid"]), int(row["mjd"]), int(row["expnum"]), f)
