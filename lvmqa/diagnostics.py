@@ -748,87 +748,115 @@ def ex_lineratios(ctx, r, cls):
 
 
 def ex_sky_oi(ctx, r, cls):
-    """[OI]6300 sky-line residual. Main plot: median residual of the faintest-Halpha 20% of the
-    science fibers (the fibers the floor uses; all fibers dotted for comparison), of the SkyE and of
-    the SkyW fibers, each normalised to the peak of its own sky model, over the sky profile. Inset:
-    the method itself - residual R/S per science fiber vs Halpha/S, coloured by spectrograph, with
-    the fitted line (intercept a = flagged value), the sky-telescope estimate and the floor."""
+    """[OI]6300 sky-line residual as it affects nebular [OI] measurements (v1.16c), all in the DAP
+    flux unit per fiber. Main plot: median continuum-subtracted spectrum of the faintest-Halpha 20%
+    of the science fibers (= the residual a faint-[OI] fiber sees) and of the brightest-Halpha 10%
+    (nebular [OI] + residual), the sky model (scaled, for the line position / shape), and in the
+    [OI] window the mean flux density of a line with 2 / 5 x the per-fiber noise of the [OI]
+    integral (WARNING / MAJOR). Inset: per-fiber [OI] flux vs Halpha flux with the fit (intercept =
+    flagged residual), the +-2 sigma per-fiber band and [OI]/Halpha = 0.1 for reference."""
     from .metrics.drp_sky_oi import CONT, LINE, measure
     m = _minst("qa_sky_oi", ctx.cfg)
     pr = m.params
     d = measure(ctx, pr)
-    w, fl, sk, tel, good, sci, smed = d["w"], d["fl"], d["sk"], d["tel"], d["good"], d["sci"], d["smed"]
+    w, fl, sk, sci, smed = d["w"], d["fl"], d["sk"], d["sci"], d["smed"]
+    U = 1e16                                    # DAP flux unit 1e-16 erg/s/cm2 (per fiber)
     a_rel, b_rel = _f(r.get("sky_oi_a_rel", np.nan)), _f(r.get("sky_oi_b", np.nan))
-    skyfib, floor = _f(r.get("sky_oi_skyfib_rel", np.nan)), _f(r.get("sky_oi_floor_rel", np.nan))
-    p = _panel(f"[OI]6300: a/S {a_rel:+.2f} (sp1 {_f(r.get('sky_oi_a_rel_sp1', np.nan)):+.2f}, "
-               f"sp2 {_f(r.get('sky_oi_a_rel_sp2', np.nan)):+.2f}, sp3 {_f(r.get('sky_oi_a_rel_sp3', np.nan)):+.2f}); "
-               f"sky fibers {skyfib:+.2f}; floor {floor:+.2f}; {_s(r.get('sky_oi_cause', ''), '')}",
-               ylabel="flux / peak of the own sky model", legend_loc="upper left")
+    a_flux = a_rel * smed * U if np.isfinite(a_rel) and np.isfinite(smed) else np.nan
+    eR = d["eR"][sci] * U
+    sig_int = float(np.nanmedian(eR)) if np.isfinite(eR).any() else np.nan   # per-fiber noise of the integral
+    a_neb = _f(r.get("sky_oi_a_neb", np.nan))
+    if not np.isfinite(a_neb):
+        nb = _f(r.get("sky_oi_neb_p90", np.nan))
+        a_neb = a_rel / nb if np.isfinite(nb) and nb > 0 else np.nan
+    qs = ", ".join(f"{_f(r.get(f'sky_oi_a_noise_sp{s}', np.nan)):+.1f}" for s in (1, 2, 3))
+    p = _panel(f"[OI]6300 bias per fiber (sp1/2/3): {qs} \u03c3; a {a_flux:+.0f}, \u03c3 {sig_int:.0f} [1e-16]"
+               + (f"; a/neb[OI] {a_neb:+.2f}" if np.isfinite(a_neb) else "")
+               + f"; a/sky {a_rel:+.3f}; {_s(r.get('sky_oi_cause', ''), '')}",
+               ylabel="flux per fiber [1e-16 erg/s/cm2/A]", legend_loc="upper left")
     mc = np.zeros(w.size, bool)
     for c0, c1 in CONT:
         mc |= (w >= c0) & (w <= c1)
     sel = (w >= 6284.0) & (w <= 6324.0)
+    inl = (w >= LINE[0]) & (w <= LINE[1])
 
     def stack(rows):
         f, s_ = _nanmed(fl[rows]), _nanmed(sk[rows])
         ok_f, ok_s = mc & np.isfinite(f), mc & np.isfinite(s_)
         if ok_f.sum() < 3 or ok_s.sum() < 3:
             return None
-        f = f - np.interp(w, w[ok_f], f[ok_f])
-        s_ = s_ - np.interp(w, w[ok_s], s_[ok_s])
-        norm = np.nanmax(s_[(w >= LINE[0]) & (w <= LINE[1])])
-        return (f / norm, s_ / norm) if np.isfinite(norm) and norm > 0 else None
+        return (f - np.interp(w, w[ok_f], f[ok_f])) * U, (s_ - np.interp(w, w[ok_s], s_[ok_s])) * U
 
     H = d["H"]
     okH = np.isfinite(H)
-    faint = sci[okH][H[okH] <= np.percentile(H[okH], 100 * pr["faint_frac"])] if okH.sum() >= 10 else sci
+    if okH.sum() >= 10:
+        faint = sci[okH][H[okH] <= np.percentile(H[okH], 100 * pr["faint_frac"])]
+        bright = sci[okH][H[okH] >= np.percentile(H[okH], 90)]
+    else:
+        faint, bright = sci, np.zeros(0, int)
     st = stack(faint)
+    sb = stack(bright) if bright.size else None
     if st is not None:
-        p["curves"].append((w[sel], st[1][sel], "sky model (faint fibers)", dict(color="0.65")))
-        p["curves"].append((w[sel], st[0][sel], f"science, faintest-Ha {pr['faint_frac']:.0%} (n={faint.size})",
-                            dict(color="k", lw=1.1)))
-    sa = stack(sci)
-    if sa is not None:
-        p["curves"].append((w[sel], sa[0][sel], "science, all fibers", dict(color="0.35", lw=0.7, ls=":")))
-    for t, col in (("SkyE", "#2a78d6"), ("SkyW", "#eb6834")):
-        rows = np.where((tel == t) & good)[0]
-        if rows.size:
-            s2 = stack(rows)
-            if s2 is not None:
-                p["curves"].append((w[sel], s2[0][sel], f"{t} fibers", dict(color=col, lw=0.8)))
+        p["curves"].append((w[sel], st[0][sel], f"faintest-Ha {pr['faint_frac']:.0%} (n={faint.size}): residual",
+                            dict(color="k", lw=1.1, drawstyle="steps-mid")))
+    if sb is not None:
+        p["curves"].append((w[sel], sb[0][sel], f"brightest-Ha 10% (n={bright.size}): nebular [OI] + residual",
+                            dict(color="#1baf7a", lw=0.9, drawstyle="steps-mid")))
+    # reference: a residual of the sky-line shape whose [OI]-window integral is 2 / 5 x the per-fiber noise
+    if st is not None and np.isfinite(sig_int):
+        dpx = float(np.median(np.diff(w)))
+        area = float(np.nansum(st[1][inl]) * dpx)
+        if np.isfinite(area) and area > 0:
+            for kk, col, tag in ((pr["warn_noise"], "#f0a020", "W"), (pr["major_noise"], "#d62728", "M")):
+                prof = st[1] * kk * sig_int / area
+                p["curves"].append((w[sel], prof[sel], f"{kk:g} \u03c3/fiber with the sky-line shape ({tag})",
+                                    dict(color=col, lw=0.8, ls="--")))
+    ys_ = [np.asarray(c[1], float) for c in p["curves"]]
+    ys_ = np.concatenate([y_[np.isfinite(y_)] for y_ in ys_]) if ys_ else np.zeros(0)
+    if ys_.size:                                # full range: the nebular line and the references stay visible
+        lo_, hi_ = min(float(ys_.min()), 0.0), max(float(ys_.max()), 0.0)
+        pad_ = 0.08 * (hi_ - lo_ or 1.0)
+        p["ylim"] = (lo_ - pad_, hi_ + pad_)
     p["spans"].append(LINE)
     p["hlines"].append(0.0)
 
-    # inset: per-fiber residual vs Halpha (what the intercept is fitted to)
+    # inset: per-fiber [OI] flux vs Halpha flux (what the intercept is fitted to), flux units
     if np.isfinite(smed) and smed > 0:
-        x, y = H / smed, d["R"][sci] / smed
+        x, y = H * U, d["R"][sci] * U
         ok = np.isfinite(x) & np.isfinite(y)
         if ok.sum() >= 10:
-            xl = np.percentile(x[ok], [2, 98])
+            xl2 = np.percentile(x[ok], [2, 98])
             yl = np.percentile(y[ok], [1, 99])
-            refs = [v_ for v_ in (a_rel, skyfib, floor, 0.0) if np.isfinite(v_)]
+            refs = [v_ for v_ in (a_flux, 0.0) if np.isfinite(v_)]
+            if np.isfinite(sig_int):
+                refs += [pr["warn_noise"] * sig_int, -pr["warn_noise"] * sig_int]
             ylo, yhi = min(yl[0], min(refs)), max(yl[1], max(refs))
-            pad = 0.15 * (yhi - ylo or 0.2)
-            x0 = min(0.0, xl[0])
+            pad = 0.15 * (yhi - ylo or 1.0)
+            x0 = min(0.0, xl2[0])
+            x1 = xl2[1] + 0.05 * (xl2[1] - x0)
             pts = []
-            for k, col in ((1, "#2a78d6"), (2, "#eb6834"), (3, "#1baf7a")):
-                mm = ok & (d["specid"] == k)
+            for kk, col in ((1, "#2a78d6"), (2, "#eb6834"), (3, "#7a3fb0")):
+                mm = ok & (d["specid"] == kk)
                 if mm.any():
-                    pts.append((x[mm], y[mm], dict(s=0.6, color=col, alpha=0.5, lw=0, label=f"sp{k}")))
+                    pts.append((x[mm], y[mm], dict(s=0.6, color=col, alpha=0.5, lw=0, label=f"sp{kk}")))
+            xx = np.linspace(x0, x1, 50)
             lines = []
-            if np.isfinite(a_rel) and np.isfinite(b_rel):
-                xx = np.array([x0, xl[1]])
-                lines.append((xx, a_rel + b_rel * xx, dict(color="k", lw=0.8, label=f"fit, a={a_rel:+.2f}")))
-            if np.isfinite(floor):
-                xf = float(np.median(x[ok][x[ok] <= np.percentile(x[ok], 100 * pr["faint_frac"])]))
-                lines.append(([xf], [floor], dict(color="k", marker="s", ms=2.5, ls="none", mfc="w", label="floor")))
-            hl = [(0.0, dict(color="0.6", lw=0.4))]
-            if np.isfinite(skyfib):
-                hl.append((skyfib, dict(color="m", lw=0.7, ls="--", label="sky fibers")))
-            p["inset"] = dict(rect=[0.60, 0.22, 0.38, 0.50], points=pts, lines=lines, hlines=hl,
-                              xlabel="Halpha / S", ylabel="R(6300) / S",
-                              xlim=(x0 - 0.05 * (xl[1] - x0), xl[1] + 0.05 * (xl[1] - x0)), ylim=(ylo - pad, yhi + pad),
-                              legend=True)
+            if np.isfinite(a_flux) and np.isfinite(b_rel):
+                lines.append((xx, a_flux + b_rel * xx, dict(color="k", lw=0.8, label=f"fit, a={a_flux:+.0f}")))
+            lines.append((xx, 0.1 * xx, dict(color="#1baf7a", lw=0.6, ls="--", label="[OI]/Ha=0.1")))
+            bands = []
+            if np.isfinite(sig_int):
+                bands.append((xx, -pr["warn_noise"] * sig_int + 0 * xx, pr["warn_noise"] * sig_int + 0 * xx,
+                              dict(color="0.6", alpha=0.25, lw=0, label=f"+-{pr['warn_noise']:g} sigma/fiber")))
+            ins = dict(rect=[0.60, 0.22, 0.38, 0.50], points=pts, lines=lines, bands=bands,
+                       hlines=[(0.0, dict(color="0.6", lw=0.4))],
+                       xlabel="Halpha flux per fiber [1e-16]", ylabel="[OI] window flux [1e-16]",
+                       xlim=(x0 - 0.05 * (xl2[1] - x0), x1), ylim=(ylo - pad, yhi + pad), legend=True)
+            lt = float(np.nanpercentile(np.abs(x[ok]), 30))
+            if lt > 0 and xl2[1] > 30 * lt:      # bright nebula: symlog keeps the faint end (the intercept) visible
+                ins["xscale"] = ("symlog", dict(linthresh=lt))
+                ins["xlim"] = (x0, x1)
+            p["inset"] = ins
     return p
 
 
@@ -916,10 +944,15 @@ def _draw(ax, p, cls):
         a = ax.inset_axes(ins.get("rect", [0.62, 0.30, 0.36, 0.50]))
         for x, y, st in ins.get("points", []):
             a.scatter(x, y, rasterized=True, **st)
+        for x, lo_, hi_, st in ins.get("bands", []):
+            a.fill_between(x, lo_, hi_, **st)
         for x, y, st in ins.get("lines", []):
             a.plot(x, y, **st)
         for h, st in ins.get("hlines", []):
             a.axhline(h, **st)
+        if ins.get("xscale"):
+            sc, kw = ins["xscale"] if isinstance(ins["xscale"], tuple) else (ins["xscale"], {})
+            a.set_xscale(sc, **kw)
         if ins.get("xlim"):
             a.set_xlim(*ins["xlim"])
         if ins.get("ylim"):

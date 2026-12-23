@@ -119,5 +119,5 @@ _make("qa_general_drp", 25, "General DRP (summary)",
       "Instrument and data-reduction integrity",
       {"qa_incomplete": "hard", "qa_flatfield": "hard", "qa_skyline_sub": "hard",
        "qa_skycont_sub": "hard", "qa_lsf": "hard", "qa_wavecal_b": "hard", "qa_wavecal_r": "hard",
-       "qa_wavecal_z": "hard", "qa_sky_oi": "hard"},
-      needs=())
+       "qa_wavecal_z": "hard"},
+      needs=())      # v1.16c: qa_sky_oi (trust in faint nebular [OI]) only soft in qa_line_fluxes

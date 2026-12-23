@@ -112,13 +112,16 @@ SPECS: Dict[str, Callable[[dict], List[dict]]] = {
            ref=[(p.get("relevance", 1.0), "gate"), (-p.get("relevance", 1.0), "")], flag=f"flag_sp{s}")
         for l in SKY_LINES_SKYLINE for s in (1, 2, 3)],
     "qa_sky_oi": lambda p: [
-        _two("a_rel", p["warn_rel"], p["major_rel"], "[OI]6300 residual at Halpha=0 / sky line, all fibers"),
-        *[_two(f"a_rel_sp{s}", p["warn_rel"], p["major_rel"], f"[OI]6300 residual / sky line, sp{s} (colour: sp{s} status)",
-               flag=f"flag_sp{s}") for s in (1, 2, 3)],
-        _p("skyfib_rel", "sky-telescope residual (weighted SkyE/SkyW) / sky line",
-           ref=[(-p["warn_rel"], ""), (p["warn_rel"], "")]),
-        _p("floor_rel", "faintest-Halpha 20% residual / sky line", ref=[(-p["warn_rel"], ""), (p["warn_rel"], "")]),
-        _two("a_noise", p["relevance"], None, "residual / per-fiber noise (relevance gate)"),
+        *[_two(f"a_noise_sp{s}", p["warn_noise"], p["major_noise"],
+               f"[OI]6300 residual / per-fiber noise, sp{s} (flag scale; colour: sp{s} status)", flag=f"flag_sp{s}")
+          for s in (1, 2, 3)],
+        _two("a_noise", p["warn_noise"], p["major_noise"], "[OI]6300 residual / per-fiber noise, all fibers"),
+        _p("a_flux", "residual per fiber [1e-16 erg/s/cm2]"),
+        _p("noise_flux", "per-fiber noise of the [OI] flux [1e-16 erg/s/cm2]"),
+        _p("a_rel", "[OI]6300 residual at Halpha=0 / sky line, all fibers (sky-model accuracy)"),
+        *[_p(f"a_rel_sp{s}", f"[OI]6300 residual / sky line, sp{s}", flag=f"flag_sp{s}") for s in (1, 2, 3)],
+        _p("skyfib_rel", "sky-telescope residual (weighted SkyE/SkyW) / sky line"),
+        _p("floor_rel", "faintest-Halpha 20% residual / sky line"),
         _p("a_snr", "residual / its error (significance gate)", ref=[(p["nsig"], "gate"), (-p["nsig"], "")]),
         _p("neb_p90", "nebular [OI] at Halpha p90 / sky line (b x H_p90)"),
         _p("beta", "shift term of the faint-fiber residual [A] (diagnostic)")],
