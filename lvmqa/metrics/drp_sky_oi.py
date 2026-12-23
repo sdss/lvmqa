@@ -25,11 +25,14 @@ nebular [OI] varies from fiber to fiber and follows the other nebular lines. Per
 Classification (per spectrograph, exposure = worst spectrograph):
     gates     |a| > nsig x e_a (significance) AND |a| > relevance x per-fiber noise of R
     severity  |a| > warn_rel / major_rel of the sky [OI] line -> WARNING / MAJOR
-    caps      MAJOR -> WARNING if the residual is positive and the sky telescopes do not
-              confirm it (sky-fiber estimate missing or lower by more than consist_tol + 10% of
-              the residual): possibly nebular [OI]; or if intercept and faint-fiber floor differ
-              by > consist_tol (extrapolation to Halpha = 0 uncertain). A negative residual
-              cannot be nebular emission (only the floor cap applies).
+    caps      MAJOR -> WARNING if the residual is positive, not confirmed by the sky telescopes
+              (sky-fiber estimate missing or off by more than consist_tol + 10% of the residual)
+              AND nebular [OI] is present (neb_p90 >= neb_frac x residual): possibly a nebular
+              [OI] background; or if intercept and faint-fiber floor differ by > consist_tol
+              (extrapolation to Halpha = 0 uncertain). A negative residual cannot be nebular.
+              In DRP 1.4 the sky fibers stay at ~0 (not independent of the sky model), so the
+              sky-fiber check alone no longer caps (v1.16b).
+    broken    |a| > absurd_rel x the sky line -> MAJOR without gates or caps.
 Values in units of the sky [OI] line (a_rel), of the error of a (a_snr) and of the per-fiber
 noise (a_noise). Classification shared with recalc (classify_sp / classify_exposure).
 """
@@ -112,6 +115,8 @@ def classify_sp(p, rel, snr, noise):
     """Flag of one spectrograph (or of the combined fibers) from a/S, a/e_a and a/noise."""
     if not np.isfinite(rel):
         return QAFlag.UNDEFINED
+    if abs(rel) > p.get("absurd_rel", np.inf):
+        return QAFlag.MAJOR                   # broken exposure / sky model: no gate applies
     if not passes_gates(p, snr, noise):
         return QAFlag.GOOD                    # not significant, or below the noise of one fiber
     if abs(rel) > p["major_rel"]:
@@ -121,13 +126,27 @@ def classify_sp(p, rel, snr, noise):
     return QAFlag.GOOD
 
 
-def classify_exposure(p, sp, a_rel, floor_rel, skyfib_rel):
-    """sp: {s: (rel, snr, noise)} -> (flag, note, cause, worst_spec, max_abs_rel, {s: flag})."""
+def classify_exposure(p, sp, a_rel, floor_rel, skyfib_rel, neb_p90=np.nan):
+    """sp: {s: (rel, snr, noise)} -> (flag, note, cause, worst_spec, max_abs_rel, {s: flag}).
+
+    cause of a WARNING / MAJOR (v1.16b):
+      sky        the sky telescopes show the same residual (same sign, >= half of it, within
+                 consist_tol + 10%; DRP <= 1.3; in DRP 1.4 the sky fibers
+                 are not independent of the sky model and stay at ~0)
+      nebular?   positive residual not confirmed by the sky fibers AND nebular [OI] present in the
+                 field (neb_p90 >= neb_frac x residual): a smooth nebular [OI] background can mimic
+                 an intercept -> MAJOR capped at WARNING
+      uncertain  not confirmed by the sky fibers (or none), no nebular [OI]: not capped (normal
+                 case in DRP 1.4)
+      broken     |residual| > absurd_rel: MAJOR, no caps
+    plus ', extrapolation' (MAJOR capped) if intercept and faint-fiber floor differ by > consist_tol."""
     flags = {s: classify_sp(p, *sp[s]) for s in sp}
     defined = {s: f for s, f in flags.items() if f != QAFlag.UNDEFINED}
     if not defined:
         return QAFlag.UNDEFINED, "no spectrograph evaluable", "", -1, np.nan, flags
-    passed = [abs(sp[s][0]) for s in defined if passes_gates(p, sp[s][1], sp[s][2])]
+    absurd = p.get("absurd_rel", np.inf)
+    passed = [abs(sp[s][0]) for s in defined
+              if abs(sp[s][0]) > absurd or passes_gates(p, sp[s][1], sp[s][2])]
     maxabs = max(passed) if passed else 0.0
     worst = max(defined, key=lambda s: (_SEV[defined[s]], abs(sp[s][0]) if np.isfinite(sp[s][0]) else 0))
     flag = defined[worst]
@@ -135,20 +154,28 @@ def classify_exposure(p, sp, a_rel, floor_rel, skyfib_rel):
     cause = ""
     note = ""
     if flag in (QAFlag.WARNING, QAFlag.MAJOR):
+        kind = "under" if rel > 0 else "over"
+        if abs(rel) > absurd:
+            cause = "broken"
+            note = (f"[OI]6300 residual {rel:+.3g} x the sky line (sp{worst}): broken exposure or sky model")
+            return flag, note, cause, int(worst), float(maxabs), flags
         # the sky fibers measure the common residual: compare with the combined intercept
         ref = a_rel if np.isfinite(a_rel) else rel
-        sky_ok = bool(np.isfinite(skyfib_rel) and abs(ref - skyfib_rel) <= p["consist_tol"] + 0.1 * abs(ref))
+        # confirmed: the sky fibers show the residual themselves (same sign, >= half of it) and agree
+        # within the tolerance (DRP 1.4: sky fibers at ~0 -> never confirmed)
+        sky_ok = bool(np.isfinite(skyfib_rel) and skyfib_rel * ref > 0 and abs(skyfib_rel) >= 0.5 * abs(ref)
+                      and abs(ref - skyfib_rel) <= p["consist_tol"] + 0.1 * abs(ref))
         floor_ok = (not np.isfinite(floor_rel)) or not np.isfinite(a_rel) or abs(a_rel - floor_rel) <= p["consist_tol"]
-        cause = "sky" if sky_ok else ("nebular?" if ref > 0 and (not np.isfinite(skyfib_rel) or skyfib_rel < ref - p["consist_tol"])
-                                       else "uncertain")
+        nebular = bool(ref > 0 and np.isfinite(neb_p90) and neb_p90 >= p.get("neb_frac", 0.5) * ref)
+        cause = "sky" if sky_ok else ("nebular?" if nebular else "uncertain")
         if flag == QAFlag.MAJOR and rel > 0 and cause == "nebular?":
             flag = QAFlag.WARNING
         if flag == QAFlag.MAJOR and not floor_ok:
             flag = QAFlag.WARNING
             cause = (cause + ", extrapolation").strip(", ")
-        kind = "under" if rel > 0 else "over"
         note = (f"[OI]6300 {kind}-subtracted by {abs(rel):.0%} of the sky line (sp{worst}); sky fibers "
-                f"{skyfib_rel:+.2f}, floor {floor_rel:+.2f}" + (f"; {cause}" if cause != "sky" else ""))
+                f"{skyfib_rel:+.2f}, floor {floor_rel:+.2f}, nebular {neb_p90:+.2f}"
+                + (f"; {cause}" if cause != "sky" else ""))
     return flag, note, cause, int(worst), float(maxabs), flags
 
 
@@ -204,7 +231,7 @@ def _values():
           ValueSpec("gamma", "f8", "A2", "Width term of the faint-fiber residual profile (diagnostic)"),
           ValueSpec("worst_spec", "i8", "", "Spectrograph driving the flag"),
           ValueSpec("max_abs_rel", "f8", "", "Largest |intercept / sky line| over the spectrographs passing the gates"),
-          ValueSpec("cause", "U24", "", "sky (confirmed by the sky telescopes) / nebular? / uncertain")]
+          ValueSpec("cause", "U24", "", "sky (confirmed by the sky telescopes) / nebular? / uncertain / broken")]
     return tuple(v)
 
 
@@ -219,11 +246,13 @@ class SkyOI(Metric):
                    "the sky-telescope fibers; in units of the sky line, gated by significance and per-fiber noise")
     requires = ("sframe_data",)
     defaults = dict(
-        warn_rel=0.10,       # |a| / sky line above -> WARNING
+        warn_rel=0.05,       # |a| / sky line above -> WARNING (0.10 before v1.16b)
         major_rel=0.30,      # ... -> MAJOR
         nsig=5.0,            # significance gate |a| > nsig x e_a
         relevance=1.0,       # relevance gate |a| > relevance x per-fiber noise
         consist_tol=0.10,    # sky-fiber / floor consistency [fraction of the sky line]
+        neb_frac=0.5,        # 'nebular?' (MAJOR capped) only if neb_p90 >= neb_frac x residual
+        absurd_rel=10.0,     # |a| / sky line above -> MAJOR 'broken' without gates or caps
         faint_frac=0.2,      # faintest-Halpha fraction for the floor
         min_fibers=30,       # per spectrograph
         min_ha_snr=10.0,     # median Halpha peak S/N to use its velocity (else v = 0)
@@ -239,11 +268,13 @@ class SkyOI(Metric):
                 "(a = [OI]6300 residual at Halpha = 0, per spectrograph)")
         return {
             "GOOD": f"|a| <= {p['warn_rel']:.0%} of the sky [OI] line, or not passing the gates ({gate})",
-            "WARNING": (f"|a| > {p['warn_rel']:.0%} of the sky line ({gate}); or MAJOR not confirmed by the "
-                        "sky telescopes (possible nebular [OI]) or by the faint-fiber floor"),
-            "MAJOR ISSUE": (f"|a| > {p['major_rel']:.0%} of the sky line, confirmed by the sky-telescope fibers "
-                            f"(within {p['consist_tol']:g}) and the faint-fiber floor; negative residuals "
-                            "(over-subtraction) need only the floor"),
+            "WARNING": (f"|a| > {p['warn_rel']:.0%} of the sky line ({gate}); or a positive MAJOR not "
+                        f"confirmed by the sky telescopes while nebular [OI] is present (b x H_p90 >= "
+                        f"{p['neb_frac']:g} x a: possible nebular background), or not confirmed by the "
+                        "faint-fiber floor"),
+            "MAJOR ISSUE": (f"|a| > {p['major_rel']:.0%} of the sky line and consistent with the faint-fiber floor "
+                            f"(within {p['consist_tol']:g}), unless a positive residual is explained by nebular [OI] "
+                            f"(see WARNING); or |a| > {p['absurd_rel']:g} x the sky line (broken, no gates)"),
             "UNDEFINED": "SFrame missing, too few good fibers or no sky [OI] line",
         }
 
@@ -310,7 +341,8 @@ class SkyOI(Metric):
                 vals["beta"], vals["gamma"] = profile_terms(w, mf, ms)
 
         flag, note, cause, worst, maxabs, flags = classify_exposure(
-            p, sp, vals.get("a_rel", np.nan), vals.get("floor_rel", np.nan), vals.get("skyfib_rel", np.nan))
+            p, sp, vals.get("a_rel", np.nan), vals.get("floor_rel", np.nan), vals.get("skyfib_rel", np.nan),
+            vals.get("neb_p90", np.nan))
         vals.update({f"flag_sp{s}": FLAG_LABELS[flags[s]] for s in SPECS})
         vals.update(worst_spec=worst, max_abs_rel=maxabs, cause=cause)
         return self.result(flag, note=note, **vals)

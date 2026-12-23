@@ -268,14 +268,15 @@ def _skyline(m, v, flag, note):
     return f, nt, upd
 
 
-@classifier("qa_sky_oi", params=("warn_rel", "major_rel", "nsig", "relevance", "consist_tol"))
+@classifier("qa_sky_oi", params=("warn_rel", "major_rel", "nsig", "relevance", "consist_tol", "neb_frac",
+                                 "absurd_rel"))
 def _sky_oi(m, v, flag, note):
     from .metrics.drp_sky_oi import SPECS, classify_exposure
     sp = {s: (_f(v.get(f"a_rel_sp{s}")), _f(v.get(f"a_snr_sp{s}")), _f(v.get(f"a_noise_sp{s}"))) for s in SPECS}
     if not any(_ok(x[0]) for x in sp.values()):
         return None
     f, nt, cause, worst, maxabs, flags = classify_exposure(m.params, sp, _f(v.get("a_rel")), _f(v.get("floor_rel")),
-                                                           _f(v.get("skyfib_rel")))
+                                                           _f(v.get("skyfib_rel")), _f(v.get("neb_p90")))
     upd = {f"flag_sp{s}": FLAG_LABELS[flags[s]] for s in SPECS}
     upd.update(worst_spec=worst, max_abs_rel=maxabs, cause=cause)
     return f, nt, upd
